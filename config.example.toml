@@ -1,0 +1,93 @@
+# Copy to ~/.config/rofi-finders/config.toml. Every key is optional; the values
+# below are the defaults unless marked "example".
+
+# rofi -theme value: a theme name from ~/.config/rofi or a path to a .rasi file.
+theme = "finders"
+
+# Terminal command. {cwd} becomes the directory to open in; a command to run, if
+# any, is appended after terminal_exec.
+terminal = ["foot", "-D", "{cwd}"]
+terminal_exec = []
+# kitty:     terminal = ["kitty", "--directory", "{cwd}"]
+# alacritty: terminal = ["alacritty", "--working-directory", "{cwd}"]; terminal_exec = ["-e"]
+# wezterm:   terminal = ["wezterm", "start", "--cwd", "{cwd}", "--"]
+
+# Opened by the alternate key on a project, in its directory. Default: $EDITOR.
+# editor = ["nvim", "."]
+
+clipboard = ["wl-copy"]           # X11: ["xclip", "-selection", "clipboard"]
+notify = ["notify-send"]
+opener = ["xdg-open"]
+
+# Menu entries and their order. Empty means every built-in whose tools exist,
+# then the [[custom]] entries.
+# Built-ins: ghr ghi ghp fh ch fbm fp fkill fport
+finders = []
+
+[keys]
+copy = "Control+y"
+alt = "Control+o"
+
+[github]
+clone_dir = "~/projects"          # where the alternate key on a repo clones to
+affiliation = "owner,collaborator,organization_member"
+search_limit = 500                # issues/PRs involving you
+
+[projects]
+roots = ["~/projects"]            # searched for git checkouts
+max_depth = 6
+
+[firefox]
+root = "~/.mozilla/firefox"       # LibreWolf: "~/.librewolf"
+# command = ["firefox", "--new-tab"]
+
+[chrome]
+root = "~/.config/google-chrome"  # Chromium: "~/.config/chromium"
+# command = ["google-chrome-stable"]
+
+# Icons need a Nerd Font. Set any to "" to hide it.
+# [icons]
+# ghr = ""
+
+[colors]
+open = "#7ee787"
+closed = "#a5a5ad"
+merged = "#d2a8ff"
+badge = "#8ab4f8"
+meta = "#a5a5ad"
+
+# Your own finders: a shell command run in the terminal. The query typed after the
+# finder name (`rofi-finders fe foo`) is in $FINDER_QUERY. These are examples and
+# need fd, fzf, bat, rg or docker.
+
+[[custom]]
+key = "fe"
+label = "Edit file"
+cwd = "~"
+command = '''
+f=$(fd --type f --hidden --exclude .git | fzf --query "$FINDER_QUERY" \
+    --preview 'bat --color=always --style=numbers {}') && exec ${EDITOR:-vi} "$f"
+'''
+
+[[custom]]
+key = "frg"
+label = "Ripgrep"
+command = '''
+hit=$(fzf --disabled --query "$FINDER_QUERY" --prompt 'rg> ' --ansi --delimiter : \
+    --bind 'start:reload:rg --line-number --no-heading --color=always --smart-case -- {q} || true' \
+    --bind 'change:reload:rg --line-number --no-heading --color=always --smart-case -- {q} || true' \
+    --preview 'bat --color=always --highlight-line {2} {1}' \
+    --preview-window 'right,55%,+{2}-10') || exit
+file=${hit%%:*}; rest=${hit#*:}
+exec ${EDITOR:-vi} +"${rest%%:*}" "$file"
+'''
+
+[[custom]]
+key = "fdk"
+label = "Docker container"
+command = '''
+id=$(docker ps --format '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}' \
+    | fzf --query "$FINDER_QUERY" --delimiter '\t' --with-nth 2,3,4 --prompt 'container> ' \
+    | cut -f1) && [ -n "$id" ] \
+    && exec docker exec -it "$id" sh -c 'command -v bash >/dev/null && exec bash || exec sh'
+'''

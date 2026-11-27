@@ -1,0 +1,635 @@
+#!/usr/bin/env python3
+"""Fuzzy finders in rofi: GitHub repos/issues/PRs, browser history, bookmarks, projects,
+processes, ports, plus your own terminal commands. Settings: see config.example.toml.
+
+Lists open from a cache and refresh in the background when stale, so the next open
+is current; `--warm` refreshes every list.
+"""
+import configparser
+import html
+import json
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import urllib.parse
+
+HOME = os.path.expanduser("~")
+XDG_CONFIG = os.environ.get("XDG_CONFIG_HOME", f"{HOME}/.config")
+CONFIG_PATH = os.environ.get("ROFI_FINDERS_CONFIG", f"{XDG_CONFIG}/rofi-finders/config.toml")
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", f"{HOME}/.cache"), "rofi-finders")
+_UNSAFE = re.compile(r"[\x00-\x1f\x7f]")
+
+# Rows may span two lines (title over details), so rows need another separator.
+SEP = "\x01"
+COPY, ALT = 10, 11  # rofi exit codes for kb-custom-1 / kb-custom-2
+
+
+def _first_cmd(*names):
+    return next((n for n in names if shutil.which(n)), names[0])
+
+
+DEFAULTS = {
+    "theme": "finders",
+    "terminal": ["foot", "-D", "{cwd}"],
+    "terminal_exec": [],
+    "editor": [os.environ.get("EDITOR", "vi"), "."],
+    "clipboard": ["wl-copy"],
+    "notify": ["notify-send"],
+    "opener": ["xdg-open"],
+    "finders": [],
+    "keys": {"copy": "Control+y", "alt": "Control+o"},
+    "icons": {
+        "ghr": "", "ghi": "", "ghp": "", "fh": "\U000f0239",
+        "ch": "", "fbm": "", "fp": "", "fkill": "\U000f068c",
+        "fport": "\U000f0318", "menu": "\U000f0349",
+    },
+    "colors": {
+        "open": "#7ee787", "closed": "#a5a5ad", "merged": "#d2a8ff",
+        "badge": "#8ab4f8", "meta": "#a5a5ad",
+    },
+    "github": {
+        "clone_dir": "~/projects",
+        "affiliation": "owner,collaborator,organization_member",
+        "search_limit": 500,
+    },
+    "projects": {"roots": ["~/projects"], "max_depth": 6},
+    "firefox": {
+        "root": "~/.mozilla/firefox",
+        "command": [_first_cmd("firefox", "firefox-developer-edition"), "--new-tab"],
+    },
+    "chrome": {
+        "root": "~/.config/google-chrome",
+        "command": [_first_cmd("google-chrome-stable", "google-chrome", "chromium")],
+    },
+    "custom": [],
+}
+
+
+def _merge(base, over):
+    out = dict(base)
+    for k, v in over.items():
+        out[k] = _merge(base[k], v) if isinstance(v, dict) and isinstance(base.get(k), dict) else v
+    return out
+
+
+def _load_config():
+    try:
+        with open(CONFIG_PATH, "rb") as f:
+            return _merge(DEFAULTS, tomllib.load(f))
+    except FileNotFoundError:
+        return DEFAULTS
+    except tomllib.TOMLDecodeError as e:
+        sys.exit(f"rofi-finders: {CONFIG_PATH}: {e}")
+
+
+CFG = _load_config()
+ICON = CFG["icons"]
+COLOR = CFG["colors"]
+
+
+def path(p):
+    return os.path.expanduser(p)
+
+
+def clean(s):
+    return " ".join(_UNSAFE.sub(" ", s or "").split())
+
+
+def esc(s):
+    return html.escape(clean(s), quote=False)
+
+
+def dim(s, alpha=50):
+    return f"<span alpha='{alpha}%'>{esc(s)}</span>"
+
+
+def tag(s, color):
+    return f"<span foreground='{color}' size='small'>{esc(s)}</span>"
+
+
+def keys_hint(*pairs):
+    return "   ".join(f"<b>{html.escape(k)}</b> {html.escape(v)}" for k, v in pairs)
+
+
+def key_copy():
+    return CFG["keys"]["copy"]
+
+
+def key_alt():
+    return CFG["keys"]["alt"]
+
+
+def rofi(rows, name, prompt, query="", hint=None, sort="fzf", matching="fuzzy", lines=1):
+    """rows are Pango markup; rofi matches on the raw text, tags included, so rows
+    searched with fuzzy matching should stay plain. Returns (index, action)."""
+    cmd = [
+        "rofi", "-dmenu", "-i", "-markup-rows", "-format", "i", "-theme", CFG["theme"],
+        "-p", f"{ICON.get(name, '')}  {prompt}".strip(),
+        "-matching", matching, "-sort", "-sorting-method", sort, "-sep", SEP,
+        "-kb-custom-1", key_copy(), "-kb-custom-2", key_alt(),
+    ]
+    if lines > 1:
+        cmd += ["-eh", str(lines), "-theme-str", "listview { lines: 6; }"]
+    if query:
+        cmd += ["-filter", query]
+    if hint:
+        cmd += ["-mesg", hint]
+    if not isinstance(rows, str):
+        rows = SEP.join(rows)
+    p = subprocess.run(cmd, input=rows, capture_output=True, text=True)
+    out = p.stdout.strip()
+    if p.returncode not in (0, COPY, ALT) or not out:
+        return None, None
+    return int(out), {0: "open", COPY: "copy", ALT: "alt"}[p.returncode]
+
+
+def spawn(*cmd, env=None):
+    subprocess.Popen(cmd, start_new_session=True, env=env,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def notify(*msg):
+    if shutil.which(CFG["notify"][0]):
+        spawn(*CFG["notify"], "rofi-finders", *msg)
+
+
+def copy(text):
+    subprocess.run(CFG["clipboard"], input=text, text=True)
+    notify("copied " + text)
+
+
+def terminal(cwd, *cmd, env=None):
+    term = [a.replace("{cwd}", cwd) for a in CFG["terminal"]]
+    spawn(*term, *(CFG["terminal_exec"] + list(cmd) if cmd else []), env=env)
+
+
+def open_url(url):
+    spawn(*CFG["opener"], url)
+
+
+# --- Cache --------------------------------------------------------------------
+
+PRODUCERS = {}  # name -> (ttl seconds, fn)
+ROWS = ".v2.rows"  # bump when the row format changes, so old caches are ignored
+RENDERERS = {}  # name -> fn(entries) -> rofi rows; rendered once per refresh, not per open
+
+
+def producer(name, ttl):
+    def deco(fn):
+        PRODUCERS[name] = (ttl, fn)
+        return fn
+    return deco
+
+
+def refresh(name):
+    lock = os.path.join(CACHE, name + ".lock")
+    os.makedirs(CACHE, exist_ok=True)
+    try:
+        # A refresh that died leaves its lock; ignore locks older than 5 minutes.
+        if time.time() - os.path.getmtime(lock) < 300:
+            return None
+        os.unlink(lock)
+    except FileNotFoundError:
+        pass
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return None
+    os.close(fd)
+    try:
+        data = PRODUCERS[name][1]()
+        out = os.path.join(CACHE, name + ".json")
+        if name in RENDERERS:
+            rows = os.path.join(CACHE, name + ROWS)
+            with open(rows + ".tmp", "w") as f:
+                f.write(SEP.join(RENDERERS[name](data)))
+            os.replace(rows + ".tmp", rows)
+        with open(out + ".tmp", "w") as f:
+            json.dump(data, f)
+        os.replace(out + ".tmp", out)
+        return data
+    finally:
+        os.unlink(lock)
+
+
+def _refresh_in_background(name):
+    spawn(sys.executable, os.path.abspath(__file__), "--refresh", name)
+
+
+def load(name):
+    """Cached data now; a stale cache is refreshed by a detached child."""
+    p = os.path.join(CACHE, name + ".json")
+    try:
+        with open(p) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return refresh(name) or PRODUCERS[name][1]()
+    if time.time() - os.path.getmtime(p) > PRODUCERS[name][0]:
+        _refresh_in_background(name)
+    return data
+
+
+def load_rows(name):
+    """Pre-rendered rows for rofi; the entries json is only read after a pick."""
+    p = os.path.join(CACHE, name + ROWS)
+    try:
+        with open(p) as f:
+            rows = f.read()
+    except OSError:
+        refresh(name)
+        with open(p) as f:
+            return f.read()
+    if time.time() - os.path.getmtime(p) > PRODUCERS[name][0]:
+        _refresh_in_background(name)
+    return rows
+
+
+def entry(name, i):
+    with open(os.path.join(CACHE, name + ".json")) as f:
+        return json.load(f)[i]
+
+
+def sqlite_copy(src, query):
+    # Browsers keep their DB locked while running, so read a copy (with its WAL).
+    with tempfile.TemporaryDirectory() as d:
+        db = os.path.join(d, "db")
+        shutil.copy(src, db)
+        if os.path.exists(src + "-wal"):
+            shutil.copy(src + "-wal", db + "-wal")
+        con = sqlite3.connect(db)
+        try:
+            return con.execute(query).fetchall()
+        finally:
+            con.close()
+
+
+# --- GitHub -------------------------------------------------------------------
+
+@producer("repos", 3600)
+def _repos():
+    out = subprocess.run(
+        ["gh", "api", "--paginate",
+         f"user/repos?per_page=100&sort=pushed&affiliation={CFG['github']['affiliation']}",
+         "-q", ".[] | [.full_name, (.description // \"\")]"],
+        capture_output=True, text=True, check=True).stdout
+    items = [json.loads(line) for line in out.splitlines()]
+    # Shortest name first: on equal score rofi keeps input order, so `foo`
+    # beats `foo-demo`.
+    return sorted(items, key=lambda r: len(r[0].split("/")[1]))
+
+
+def repos(query):
+    items = load("repos")
+    # Name only and no markup: fuzzy matching runs over the raw row, and over
+    # descriptions it hit almost every repo.
+    rows = [html.escape(n) for n, _ in items]
+    clone_dir = path(CFG["github"]["clone_dir"])
+    # Edit distance ranks owner/foo above owner/foo-demo; rofi's fzf sort did not.
+    i, act = rofi(rows, "ghr", "repo", query, sort="normal", hint=keys_hint(
+        ("Enter", "open"), (key_copy(), "copy url"),
+        (key_alt(), "terminal in " + CFG["github"]["clone_dir"])))
+    if i is None:
+        return
+    name = items[i][0]
+    url = f"https://github.com/{name}"
+    if act == "copy":
+        copy(url)
+    elif act == "alt":
+        d = os.path.join(clone_dir, name.split("/")[1])
+        if os.path.isdir(d):
+            terminal(d)
+        else:
+            os.makedirs(clone_dir, exist_ok=True)
+            terminal(clone_dir, "sh", "-c",
+                     f"gh repo clone {shlex.quote(name)} {shlex.quote(d)} && cd {shlex.quote(d)}"
+                     ' && exec "${SHELL:-sh}" -i')
+    else:
+        open_url(url)
+
+
+def _gh_search(sub):
+    out = subprocess.run(
+        ["gh", "search", sub, "--involves", "@me", "--limit", str(CFG["github"]["search_limit"]),
+         "--sort", "updated", "--json", "number,title,state,url,repository"],
+        capture_output=True, text=True, check=True).stdout
+    return json.loads(out)
+
+
+producer("issues", 600)(lambda: _gh_search("issues"))
+producer("prs", 600)(lambda: _gh_search("prs"))
+
+
+def gh_items(kind, query):
+    name = "ghi" if kind == "issue" else "ghp"
+    items = load("issues" if kind == "issue" else "prs")
+    rows = [f"<b>{esc(it['title'])}</b>\n"
+            f"{tag(it['state'], COLOR.get(it['state'].lower(), COLOR['meta']))}  "
+            f"{dim(it['repository']['nameWithOwner'] + '#' + str(it['number']))}"
+            for it in items]
+    i, act = rofi(rows, name, kind, query, matching="normal", lines=2,
+                  hint=keys_hint(("Enter", "open"), (key_copy(), "copy url")))
+    if i is None:
+        return
+    url = items[i]["url"]
+    copy(url) if act == "copy" else open_url(url)
+
+
+# --- Browsers -----------------------------------------------------------------
+
+class FinderError(Exception):
+    pass
+
+
+def firefox_root():
+    return path(CFG["firefox"]["root"])
+
+
+def firefox_profile():
+    root = firefox_root()
+    ini = configparser.ConfigParser()
+    ini.read(f"{root}/installs.ini")
+    for sec in ini.sections():
+        if ini.has_option(sec, "Default"):
+            return f"{root}/{ini.get(sec, 'Default')}"
+    raise FinderError(f"no Firefox profile in {root}/installs.ini")
+
+
+def short_url(u):
+    p = urllib.parse.urlsplit(u)
+    s = p.netloc.removeprefix("www.") + p.path.rstrip("/")
+    return s if len(s) <= 70 else s[:69] + "…"
+
+
+def url_rows(entries):
+    """entries: [url, title, badge, ...] lists, best first."""
+    return [f"<b>{esc(e[1] or short_url(e[0]))}</b>\n"
+            + (f"{tag(e[2], COLOR['badge'])}  " if e[2] else "") + dim(short_url(e[0]))
+            for e in entries]
+
+
+def pick_url(cache, name, prompt, query, opener):
+    # Word matching: every typed word must appear. Fuzzy over long title+URL rows
+    # matched scattered letters in nearly every page.
+    i, act = rofi(load_rows(cache), name, prompt, query, matching="normal", lines=2,
+                  hint=keys_hint(("Enter", "open"), (key_copy(), "copy url")))
+    if i is None:
+        return
+    e = entry(cache, i)
+    copy(e[0]) if act == "copy" else opener(e)
+
+
+def firefox_containers():
+    """userContextId -> name. The four built-in containers carry no name in
+    containers.json; ids 1-4 are Firefox's defaults."""
+    names = {1: "Personal", 2: "Work", 3: "Banking", 4: "Shopping"}
+    try:
+        with open(f"{firefox_profile()}/containers.json") as f:
+            for c in json.load(f)["identities"]:
+                if c.get("public") and c.get("name"):
+                    names[c["userContextId"]] = c["name"]
+    except (OSError, ValueError, KeyError):
+        pass
+    return names
+
+
+def open_firefox(url, container=None):
+    # Firefox has no CLI flag for containers; the "Open external links in a container"
+    # add-on handles ext+container: links (it asks for confirmation on unsigned ones).
+    if container:
+        url = "ext+container:" + urllib.parse.urlencode({"name": container, "url": url})
+    spawn(*CFG["firefox"]["command"], url)
+
+
+@producer("firefox", 30)
+def _firefox():
+    names = firefox_containers()
+    # Container of the latest visit. Firefox only started recording it recently, so
+    # older pages have 0 and open without one (MAC site assignments still apply).
+    rows = sqlite_copy(f"{firefox_profile()}/places.sqlite", """
+        SELECT p.url, coalesce(p.title, ''),
+               (SELECT v.userContextId FROM moz_historyvisits v
+                WHERE v.place_id = p.id ORDER BY v.visit_date DESC LIMIT 1)
+        FROM moz_places p WHERE p.last_visit_date IS NOT NULL AND p.url LIKE 'http%'
+        ORDER BY p.frecency DESC LIMIT 50000""")
+    return [[u, t, names.get(ctx, "") if ctx else ""] for u, t, ctx in rows]
+
+
+for _n in ("firefox", "bookmarks", "chrome"):
+    RENDERERS[_n] = url_rows
+
+
+def firefox_history(query):
+    pick_url("firefox", "fh", "firefox", query, lambda e: open_firefox(e[0], e[2]))
+
+
+@producer("bookmarks", 300)
+def _bookmarks():
+    rows = sqlite_copy(f"{firefox_profile()}/places.sqlite", """
+        SELECT p.url, coalesce(b.title, p.title, ''), ''
+        FROM moz_bookmarks b JOIN moz_places p ON p.id = b.fk WHERE b.type = 1
+        ORDER BY p.frecency DESC""")
+    return [list(r) for r in rows]
+
+
+def firefox_bookmarks(query):
+    pick_url("bookmarks", "fbm", "bookmark", query, lambda e: open_firefox(e[0]))
+
+
+def chrome_root():
+    return path(CFG["chrome"]["root"])
+
+
+def chrome_profile_names():
+    try:
+        with open(f"{chrome_root()}/Local State") as f:
+            cache = json.load(f)["profile"]["info_cache"]
+        return {k: v.get("name", k) for k, v in cache.items()}
+    except (OSError, ValueError, KeyError):
+        return {}
+
+
+@producer("chrome", 30)
+def _chrome():
+    root = chrome_root()
+    names = chrome_profile_names()
+    entries = []
+    for prof in sorted(os.listdir(root)):
+        hist = f"{root}/{prof}/History"
+        if not (prof == "Default" or prof.startswith("Profile ")) or not os.path.exists(hist):
+            continue
+        for url, title, score in sqlite_copy(hist, """
+                SELECT url, title, visit_count + typed_count * 10
+                FROM urls WHERE url LIKE 'http%' AND hidden = 0"""):
+            entries.append((score, [url, title, names.get(prof, prof), prof]))
+    entries.sort(key=lambda e: -e[0])
+    return [e[1] for e in entries]
+
+
+def chrome_history(query):
+    # entries are [url, title, profile name, profile dir]; the name is shown so you
+    # know which window it opens in.
+    pick_url("chrome", "ch", "chrome", query,
+             lambda e: spawn(*CFG["chrome"]["command"], f"--profile-directory={e[3]}", e[0]))
+
+
+# --- Local --------------------------------------------------------------------
+
+def projects(query):
+    roots = [path(r) for r in CFG["projects"]["roots"]]
+    roots = [r for r in roots if os.path.isdir(r)]
+    if not roots:
+        raise FinderError("none of projects.roots exist")
+    out = subprocess.run(
+        ["fd", "--hidden", "--no-ignore", "--type", "d",
+         "--max-depth", str(CFG["projects"]["max_depth"]), "^\\.git$", *roots],
+        capture_output=True, text=True).stdout
+    dirs = sorted({p.rstrip("/").removesuffix("/.git") for p in out.splitlines()})
+    rows = [f"<b>{esc(os.path.basename(d))}</b>   {dim(os.path.dirname(d).replace(HOME, '~', 1))}"
+            for d in dirs]
+    i, act = rofi(rows, "fp", "project", query, matching="normal", hint=keys_hint(
+        ("Enter", "terminal"), (key_alt(), "editor"), (key_copy(), "copy path")))
+    if i is None:
+        return
+    d = dirs[i]
+    if act == "copy":
+        copy(d)
+    elif act == "alt":
+        terminal(d, *CFG["editor"])
+    else:
+        terminal(d)
+
+
+def processes(query):
+    out = subprocess.run(["ps", "-u", str(os.getuid()), "-o", "pid=,%cpu=,%mem=,args=",
+                          "--sort=-%cpu"], capture_output=True, text=True).stdout
+    procs = [l.split(None, 3) for l in out.splitlines() if l.strip()]
+    procs = [p for p in procs if len(p) == 4]
+    rows = [f"<b>{esc(os.path.basename(a.split()[0]))}</b> {dim(a[:120])}   "
+            f"{tag(f'{pid} · {cpu}% cpu · {mem}% mem', COLOR['meta'])}"
+            for pid, cpu, mem, a in procs]
+    i, act = rofi(rows, "fkill", "kill", query, matching="normal",
+                  hint=keys_hint(("Enter", "SIGTERM"), (key_alt(), "SIGKILL")))
+    if i is None:
+        return
+    subprocess.run(["kill", "-9" if act == "alt" else "-15", procs[i][0]])
+
+
+def ports(query):
+    lines = subprocess.run(["ss", "-ltnpH"], capture_output=True, text=True).stdout.splitlines()
+    parsed = []
+    for l in lines:
+        f = l.split()
+        proc = re.search(r'\(\("([^"]+)",pid=(\d+)', l)
+        parsed.append((f[3] if len(f) > 3 else l, proc.group(1) if proc else "?",
+                       proc.group(2) if proc else None))
+    rows = [f"<b>{esc(addr)}</b>   {dim(name)}"
+            + (f"   {tag('pid ' + pid, COLOR['meta'])}" if pid else "")
+            for addr, name, pid in parsed]
+    i, act = rofi(rows, "fport", "port", query, matching="normal",
+                  hint=keys_hint(("Enter", "kill owning process (yours only)")))
+    if i is None:
+        return
+    pid = parsed[i][2]
+    if pid:
+        subprocess.run(["kill", pid])
+    else:
+        notify("no pid visible (process not yours?)")
+
+
+def custom(spec):
+    """A [[custom]] entry from the config: a shell command run in a terminal, with
+    the typed query in $FINDER_QUERY."""
+    def run(query):
+        env = dict(os.environ, FINDER_QUERY=query)
+        terminal(path(spec.get("cwd", "~")), "sh", "-c", spec["command"], env=env)
+    return run
+
+
+# --- Registry -----------------------------------------------------------------
+
+def _has(*cmds):
+    return all(shutil.which(c) for c in cmds)
+
+
+# key -> (label, run, available, cache names it reads)
+BUILTIN = {
+    "ghr": ("GitHub repo", repos, lambda: _has("gh"), ["repos"]),
+    "ghi": ("GitHub issue", lambda q: gh_items("issue", q), lambda: _has("gh"), ["issues"]),
+    "ghp": ("GitHub pull request", lambda q: gh_items("pr", q), lambda: _has("gh"), ["prs"]),
+    "fh": ("Firefox history", firefox_history,
+           lambda: os.path.exists(f"{firefox_root()}/installs.ini"), ["firefox"]),
+    "ch": ("Chrome history", chrome_history, lambda: os.path.isdir(chrome_root()), ["chrome"]),
+    "fbm": ("Firefox bookmark", firefox_bookmarks,
+            lambda: os.path.exists(f"{firefox_root()}/installs.ini"), ["bookmarks"]),
+    "fp": ("Project", projects, lambda: _has("fd"), []),
+    "fkill": ("Kill process", processes, lambda: _has("ps"), []),
+    "fport": ("Listening port", ports, lambda: _has("ss"), []),
+}
+
+
+def finders():
+    """Menu entries in order. With `finders` unset in the config, every built-in whose
+    tools or browser profile exist, then the custom entries."""
+    table = dict(BUILTIN)
+    for spec in CFG["custom"]:
+        if not spec.get("key") or not spec.get("command"):
+            sys.exit("rofi-finders: each [[custom]] needs key and command")
+        table[spec["key"]] = (spec.get("label", spec["key"]), custom(spec), lambda: True, [])
+        if "icon" in spec:
+            ICON[spec["key"]] = spec["icon"]
+    if CFG["finders"]:
+        unknown = [k for k in CFG["finders"] if k not in table]
+        if unknown:
+            sys.exit(f"rofi-finders: unknown finders in config: {', '.join(unknown)}")
+        return {k: table[k] for k in CFG["finders"]}
+    return {k: v for k, v in table.items() if v[2]()}
+
+
+def run(fn, query):
+    try:
+        fn(query)
+    except (FinderError, subprocess.CalledProcessError, OSError) as e:
+        notify(str(e))
+        sys.exit(f"rofi-finders: {e}")
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        print("\nusage: rofi-finders [--warm | --list | <finder> [query] | query]")
+        return
+    if args[:1] == ["--refresh"]:
+        refresh(args[1])
+        return
+    table = finders()
+    if args[:1] == ["--list"]:
+        for k, (label, *_rest) in table.items():
+            print(f"{k}\t{label}")
+        return
+    if args[:1] == ["--warm"]:
+        for name in {c for v in table.values() for c in v[3]}:
+            try:
+                refresh(name)
+            except Exception as e:  # one failing source (gh offline) must not stop the rest
+                print(f"rofi-finders: {name}: {e}", file=sys.stderr)
+        return
+    if args and args[0] in table:
+        run(table[args[0]][1], " ".join(args[1:]))
+        return
+    keys = list(table)
+    rows = [f"{ICON.get(k, '')}   <b>{esc(table[k][0])}</b>   {dim(k, 40)}" for k in keys]
+    i, _ = rofi(rows, "menu", "find", " ".join(args), matching="normal")
+    if i is not None:
+        run(table[keys[i]][1], "")
+
+
+if __name__ == "__main__":
+    main()

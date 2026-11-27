@@ -1,0 +1,66 @@
+/* rofi-finders: wide dark panel with a match counter and key hints under the input.
+ * Install as ~/.config/rofi/finders.rasi, or point `theme` in the config at it. */
+* {
+    bg:          rgba(8, 8, 10, 92%);
+    bg-alt:      rgba(255, 255, 255, 4%);
+    line:        rgba(255, 255, 255, 8%);
+    fg:          #d4d4d8;
+    fg-dim:      #6e6e76;
+    accent:      #8ab4f8;
+    accent-soft: rgba(138, 180, 248, 12%);
+
+    background-color: transparent;
+    text-color:       @fg;
+    font:             "JetBrainsMono Nerd Font 11";
+}
+
+window {
+    background-color: @bg;
+    border:           1px solid;
+    border-color:     @line;
+    border-radius:    16px;
+    width:            960px;
+    padding:          10px;
+}
+
+mainbox { children: [inputbar, message, listview]; spacing: 8px; }
+
+inputbar {
+    background-color: @bg-alt;
+    padding:          12px 16px;
+    border-radius:    12px;
+    spacing:          0;
+    children:         [prompt, entry, num-filtered-rows, textbox-num-sep, num-rows];
+}
+
+prompt            { text-color: @accent; padding: 0 12px 0 0; }
+entry             { text-color: #ffffff; cursor: text; placeholder: "type to filter"; placeholder-color: @fg-dim; }
+num-filtered-rows { text-color: @fg; expand: false; }
+textbox-num-sep   { text-color: @fg-dim; str: " / "; expand: false; }
+num-rows          { text-color: @fg-dim; expand: false; }
+
+message { padding: 0 8px; border: 0; background-color: transparent; }
+textbox { text-color: @fg-dim; font: "JetBrainsMono Nerd Font 9"; markup: true; }
+
+listview {
+    lines:        11;
+    spacing:      2px;
+    fixed-height: true;
+    scrollbar:    false;
+}
+
+element {
+    padding:       9px 14px;
+    border-radius: 10px;
+}
+
+element selected {
+    background-color: @accent-soft;
+    text-color:       #ffffff;
+}
+
+element-text {
+    text-color:     inherit;
+    vertical-align: 0.5;
+    highlight:      bold #8ab4f8;
+}
